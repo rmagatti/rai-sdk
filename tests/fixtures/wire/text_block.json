@@ -1,0 +1,17 @@
+{
+  "block": {
+    "citations": [
+      {
+        "cited_text": "An example passage.",
+        "encrypted_index": "opaque-index",
+        "title": "Example page",
+        "type": "web_search_result_location",
+        "url": "https://example.com/page"
+      }
+    ],
+    "text": "The page says so.",
+    "type": "text"
+  },
+  "index": 2,
+  "type": "text_block"
+}

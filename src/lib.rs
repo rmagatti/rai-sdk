@@ -19,6 +19,11 @@
 //! - **Tool calling** — register typed async tools with [`Tool`];
 //!   [`RequestBuilder::generate`] runs the tool loop, feeding results back until
 //!   the model produces a final answer.
+//! - **Server tools** — advertise provider-executed tools such as web search
+//!   with [`ServerToolDefinition`] and [`RequestBuilder::server_tools`], receive
+//!   their blocks and citations on the wire stream, and send them back with
+//!   [`Message::assistant_with_blocks`]. The [`web_search`] module reads the
+//!   documented web search shapes.
 //! - **MCP tools** — with the `mcp` feature, the `mcp` module registers a
 //!   Model Context Protocol server's whole tool catalog and executes its calls
 //!   through one generic path.
@@ -141,6 +146,7 @@ mod guide {
     chapter!(ToolCalling, "../docs/src/tool-calling.md");
     #[cfg(feature = "mcp")]
     chapter!(McpTools, "../docs/src/mcp.md");
+    chapter!(ServerTools, "../docs/src/server-tools.md");
     chapter!(Streaming, "../docs/src/streaming.md");
     chapter!(MultimodalPrompts, "../docs/src/multimodal-prompts.md");
     chapter!(RetriesAndErrors, "../docs/src/retries-and-errors.md");
@@ -159,6 +165,7 @@ pub mod model;
 pub mod provider;
 pub mod retry;
 pub mod tool;
+pub mod web_search;
 pub mod wire;
 
 pub use client::{Client, ClientBuilder, RequestBuilder};
@@ -166,13 +173,14 @@ pub use config::{Config, EndpointCapabilities};
 pub use error::{Capability, Error, ProviderKind, Result, ToolArgumentIssue};
 pub use generation::{GenerationConfig, ReasoningEffort};
 pub use message::{
-    ContentBlock, ImageSource, Message, Prompt, Response, Role, StreamChunk, StructuredOutput,
-    ToolCall, ToolDefinition, Usage,
+    ContentBlock, ImageSource, Message, Prompt, Response, Role, ServerToolDefinition,
+    ServerToolUsage, StreamChunk, StructuredOutput, ToolCall, ToolDefinition, Usage,
 };
 pub use model::{AnthropicModel, Model, OpenAICompatibleModel, OpenAIModel, OpenRouterModel};
 pub use retry::RetryConfig;
 pub use schemars::{self, JsonSchema};
 pub use tool::{Tool, ToolContext, ToolOutput};
 pub use wire::{
-    StreamAccumulator, WIRE_PROTOCOL_VERSION, WireError, WireErrorKind, WireStreamEvent,
+    StreamAccumulator, WIRE_PROTOCOL_VERSION, WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS, WireError,
+    WireErrorKind, WireStreamEvent,
 };

@@ -1,0 +1,16 @@
+{
+  "block": {
+    "caller": {
+      "type": "direct"
+    },
+    "id": "toolu_1",
+    "input": {
+      "key": "example query"
+    },
+    "name": "lookup",
+    "type": "tool_use"
+  },
+  "id": "toolu_1",
+  "index": 3,
+  "type": "tool_use_block"
+}

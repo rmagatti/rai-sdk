@@ -182,4 +182,5 @@ Tools can be registered on the client (shared by every request) or per request:
 
 - Raw streaming rejects requests with registered tools. See [Streaming](./streaming.md).
 - A provider that does not support tool calling produces `Error::ToolProviderUnsupported`.
+- Provider-executed tools such as hosted web search are advertised separately, with `.server_tools(..)`. See [Server tools and provider blocks](./server-tools.md).
 - Tool names must be unique per client; registering a duplicate is an error.

@@ -23,7 +23,7 @@ use crate::{
     config::Config,
     error::{Error, ProviderKind, Result},
     generation::GenerationConfig,
-    message::{Message, Prompt, Response, StructuredOutput, ToolDefinition},
+    message::{Message, Prompt, Response, ServerToolDefinition, StructuredOutput, ToolDefinition},
     model::Model,
     retry::RetryConfig,
     tool::{Tool, ToolContext, ToolRegistry},
@@ -302,12 +302,13 @@ impl<ModelState> Client<ModelState> {
         config: &GenerationConfig,
         retry_config: &RetryConfig,
         tool_registry: &ToolRegistry,
+        server_tools: &[ServerToolDefinition],
     ) -> Result<Response> {
         let Some(tool_definitions) =
             (!tool_registry.is_empty()).then(|| tool_registry.definitions())
         else {
             return crate::retry::with_retry(retry_config, "generate", || {
-                self.generate_once_internal(model.clone(), prompt, config, None)
+                self.generate_once_internal(model.clone(), prompt, config, None, server_tools)
             })
             .await;
         };
@@ -322,6 +323,7 @@ impl<ModelState> Client<ModelState> {
                     &prompt_with_tools,
                     config,
                     Some(&tool_definitions),
+                    server_tools,
                 )
             })
             .await?;
@@ -364,9 +366,10 @@ impl<ModelState> Client<ModelState> {
         prompt: &Prompt,
         config: &GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[ServerToolDefinition],
     ) -> Result<Response> {
         #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openrouter")))]
-        let _ = (prompt, config, tool_definitions);
+        let _ = (prompt, config, tool_definitions, server_tools);
 
         match model {
             #[cfg(feature = "openai")]
@@ -376,7 +379,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::OpenAI))?;
                 provider
-                    .generate(openai_model, prompt, config, tool_definitions)
+                    .generate_with_server_tools(
+                        openai_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -387,7 +396,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::OpenAICompatible))?;
                 provider
-                    .generate(compatible_model, prompt, config, tool_definitions)
+                    .generate_with_server_tools(
+                        compatible_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -398,7 +413,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::Anthropic))?;
                 provider
-                    .generate(anthropic_model, prompt, config, tool_definitions)
+                    .generate_with_server_tools(
+                        anthropic_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -409,7 +430,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::OpenRouter))?;
                 provider
-                    .generate(openrouter_model, prompt, config, tool_definitions)
+                    .generate_with_server_tools(
+                        openrouter_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -441,9 +468,11 @@ impl<ModelState> Client<ModelState> {
         config: &GenerationConfig,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
     {
-        ensure_streamable(&self.tool_registry, &[])?;
-        self.generate_stream_inner(model, prompt, config, None)
-            .await
+        ensure_streamable(&self.tool_registry, &[], &[])?;
+        let stream = self
+            .generate_stream_inner(model, prompt, config, None, &[])
+            .await?;
+        Ok(without_provider_blocks_unless(false, stream))
     }
 
     /// Open a provider stream with optional tool definitions.
@@ -451,17 +480,18 @@ impl<ModelState> Client<ModelState> {
     /// Callers are responsible for rejecting tool-bearing requests that cannot
     /// support them. [`stream_wire_events`](RequestBuilder::stream_wire_events)
     /// passes definitions through for its remote client to execute.
-    #[instrument(skip(self, prompt, config))]
+    #[instrument(skip(self, prompt, config, server_tools))]
     async fn generate_stream_inner(
         &self,
         model: Model,
         prompt: &Prompt,
         config: &GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[ServerToolDefinition],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
     {
         #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openrouter")))]
-        let _ = (prompt, config, tool_definitions);
+        let _ = (prompt, config, tool_definitions, server_tools);
 
         match model {
             #[cfg(feature = "openai")]
@@ -471,7 +501,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::OpenAI))?;
                 provider
-                    .generate_stream(openai_model, prompt, config, tool_definitions)
+                    .generate_stream_with_server_tools(
+                        openai_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -482,7 +518,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::OpenAICompatible))?;
                 provider
-                    .generate_stream(compatible_model, prompt, config, tool_definitions)
+                    .generate_stream_with_server_tools(
+                        compatible_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -493,7 +535,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::Anthropic))?;
                 provider
-                    .generate_stream(anthropic_model, prompt, config, tool_definitions)
+                    .generate_stream_with_server_tools(
+                        anthropic_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -504,7 +552,13 @@ impl<ModelState> Client<ModelState> {
                     .as_ref()
                     .ok_or_else(|| Error::ProviderNotConfigured(ProviderKind::OpenRouter))?;
                 provider
-                    .generate_stream(openrouter_model, prompt, config, tool_definitions)
+                    .generate_stream_with_server_tools(
+                        openrouter_model,
+                        prompt,
+                        config,
+                        tool_definitions,
+                        server_tools,
+                    )
                     .await
             }
 
@@ -587,6 +641,8 @@ struct ResolvedRequest {
     retry_config: RetryConfig,
     tool_registry: ToolRegistry,
     definition_only_tools: Vec<ToolDefinition>,
+    server_tools: Vec<ServerToolDefinition>,
+    provider_blocks: bool,
 }
 
 #[doc(hidden)]
@@ -613,6 +669,9 @@ pub struct PromptReady;
 /// | [`stream`](Self::stream) | stream of provider events | not supported |
 /// | [`generate_stream_events`](Self::generate_stream_events) | stream of high-level events | not supported |
 /// | [`stream_wire_events`](Self::stream_wire_events) | proxy-safe wire events | no, definitions are advertised |
+///
+/// Provider-executed [`server_tools`](Self::server_tools) are run by the
+/// provider, not by this crate; see that method for where they are supported.
 /// | [`stream_accumulated`](Self::stream_accumulated) | [`Response`] | not supported |
 ///
 /// Methods ending in `_once` make exactly one provider call and never execute
@@ -662,6 +721,8 @@ pub struct RequestBuilder<
     prompt: Option<Prompt>,
     tool_override: ToolOverride,
     definition_only_tools: Vec<ToolDefinition>,
+    server_tools: Vec<ServerToolDefinition>,
+    provider_blocks: bool,
     prompt_state: PhantomData<PromptState>,
     model_state: PhantomData<RequestModelState>,
 }
@@ -676,6 +737,8 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptMissing, ClientModelState, C
             prompt: None,
             tool_override: ToolOverride::Inherit,
             definition_only_tools: Vec::new(),
+            server_tools: Vec::new(),
+            provider_blocks: false,
             prompt_state: PhantomData,
             model_state: PhantomData,
         }
@@ -696,6 +759,8 @@ impl<'a, PromptState, RequestModelState, ClientModelState>
             prompt: self.prompt,
             tool_override: self.tool_override,
             definition_only_tools: self.definition_only_tools,
+            server_tools: self.server_tools,
+            provider_blocks: self.provider_blocks,
             prompt_state: PhantomData,
             model_state: PhantomData,
         }
@@ -712,6 +777,8 @@ impl<'a, PromptState, RequestModelState, ClientModelState>
             prompt: self.prompt,
             tool_override: self.tool_override,
             definition_only_tools: self.definition_only_tools,
+            server_tools: self.server_tools,
+            provider_blocks: self.provider_blocks,
             prompt_state: PhantomData,
             model_state: PhantomData,
         }
@@ -861,13 +928,84 @@ impl<'a, PromptState, RequestModelState, ClientModelState>
         self
     }
 
-    /// Disable all tools for this request, including client defaults.
+    /// Advertise provider-executed server tools, such as web search.
+    ///
+    /// The provider runs these itself, so nothing is executed locally. Only the
+    /// Anthropic Messages codec sends them; it lists them before the function
+    /// tools. The SDK's Chat Completions codec does not currently encode hosted
+    /// (server) tools, so a request for any other provider fails with
+    /// [`Error::InvalidRequest`] rather than going out without them, as does a
+    /// definition whose `fields` contain a `"type"` key.
+    ///
+    /// Supported by [`stream_wire_events`](Self::stream_wire_events), which
+    /// reports the provider's server-tool blocks and citations, and by
+    /// [`generate_once`](Self::generate_once) and the auto-executing
+    /// `generate` methods, which forward them on every round. The other
+    /// streaming methods cannot surface server-tool blocks and reject them;
+    /// [`generate_structured_once`](Self::generate_structured_once) ignores
+    /// them as it ignores every tool.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use rai_sdk::{ClientBuilder, Model, ServerToolDefinition};
+    /// use serde_json::json;
+    ///
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let client = ClientBuilder::new().from_env().model(Model::claude_sonnet_46()).build()?;
+    /// let events = client
+    ///     .request()
+    ///     .server_tools([ServerToolDefinition::new("web_search_20250305")
+    ///         .with_field("name", json!("web_search"))
+    ///         .with_field("max_uses", json!(3))])
+    ///     .prompt("What changed in the latest release?")
+    ///     .stream_wire_events()
+    ///     .await?;
+    /// # let _ = events;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn server_tools<T>(mut self, tools: T) -> Self
+    where
+        T: IntoIterator<Item = ServerToolDefinition>,
+    {
+        self.server_tools.extend(tools);
+        self
+    }
+
+    /// Opt in to the replayable provider-block events on streams.
+    ///
+    /// With this on, [`stream_wire_events`](Self::stream_wire_events) and
+    /// [`stream`](Self::stream) also report every finished provider block
+    /// verbatim — [`TextBlock`](crate::wire::WireStreamEvent::TextBlock) with
+    /// its citations, [`ToolUseBlock`](crate::wire::WireStreamEvent::ToolUseBlock),
+    /// [`OpaqueBlock`](crate::wire::WireStreamEvent::OpaqueBlock) for signed or
+    /// redacted thinking, and the server-tool events — so a turn can be sent
+    /// back exactly as the provider produced it with
+    /// [`Message::assistant_with_blocks`]. Only the Anthropic Messages codec
+    /// produces these. A wire stream that opts in announces
+    /// [`WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS`](crate::wire::WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS)
+    /// in its `message_start`, because a client built against an older
+    /// `rai-sdk` cannot parse them.
+    ///
+    /// Off by default, so existing streams are unchanged. Advertising
+    /// [`server_tools`](Self::server_tools) turns it on, since their results
+    /// are only usable through these events. Replaying earlier provider blocks
+    /// in the prompt works either way.
+    pub fn provider_blocks(mut self, enabled: bool) -> Self {
+        self.provider_blocks = enabled;
+        self
+    }
+
+    /// Disable all tools for this request, including client defaults and any
+    /// server tools.
     ///
     /// Also the way to stream from a client that has tools registered, since the
     /// streaming methods reject any request carrying tools.
     pub fn no_tools(mut self) -> Self {
         self.tool_override = ToolOverride::None;
         self.definition_only_tools.clear();
+        self.server_tools.clear();
         self
     }
 }
@@ -907,12 +1045,18 @@ impl<'a, PromptState, ClientModelState>
             .clone()
             .unwrap_or_else(|| self.client.default_retry_config.clone());
 
+        self.server_tools
+            .iter()
+            .try_for_each(ServerToolDefinition::validate)?;
+
         Ok(ResolvedRequest {
             model,
             config,
             retry_config,
             tool_registry,
             definition_only_tools: self.definition_only_tools.clone(),
+            server_tools: self.server_tools.clone(),
+            provider_blocks: self.provider_blocks || !self.server_tools.is_empty(),
         })
     }
 }
@@ -983,6 +1127,7 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                 &resolved.config,
                 &resolved.retry_config,
                 &resolved.tool_registry,
+                &resolved.server_tools,
             )
             .await
     }
@@ -1036,6 +1181,7 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                 prompt,
                 &resolved.config,
                 tool_definitions.as_deref(),
+                &resolved.server_tools,
             )
         })
         .await
@@ -1103,6 +1249,7 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                 &config,
                 &resolved.retry_config,
                 &resolved.tool_registry,
+                &resolved.server_tools,
             )
             .await?;
 
@@ -1130,8 +1277,9 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
             .as_ref()
             .expect("prompt-ready request builder must contain a prompt");
         let config = structured_config_for::<T>(&resolved.config)?;
-        let ignored_tool_count =
-            resolved.tool_registry.definitions().len() + resolved.definition_only_tools.len();
+        let ignored_tool_count = resolved.tool_registry.definitions().len()
+            + resolved.definition_only_tools.len()
+            + resolved.server_tools.len();
         if ignored_tool_count > 0 {
             info!(
                 tool_count = ignored_tool_count,
@@ -1141,8 +1289,13 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
 
         let response =
             crate::retry::with_retry(&resolved.retry_config, "generate_structured_once", || {
-                self.client
-                    .generate_once_internal(resolved.model.clone(), prompt, &config, None)
+                self.client.generate_once_internal(
+                    resolved.model.clone(),
+                    prompt,
+                    &config,
+                    None,
+                    &[],
+                )
             })
             .await?;
 
@@ -1179,6 +1332,7 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                 &resolved.config,
                 &resolved.retry_config,
                 &resolved.tool_registry,
+                &resolved.server_tools,
             )
             .await
     }
@@ -1218,7 +1372,11 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
             .as_ref()
             .expect("prompt-ready request builder must contain a prompt");
 
-        ensure_streamable(&resolved.tool_registry, &resolved.definition_only_tools)?;
+        ensure_streamable(
+            &resolved.tool_registry,
+            &resolved.definition_only_tools,
+            &resolved.server_tools,
+        )?;
 
         let mut stream = crate::retry::with_retry(&resolved.retry_config, "stream", || {
             self.client.generate_stream_inner(
@@ -1226,6 +1384,7 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                 prompt,
                 &resolved.config,
                 None,
+                &[],
             )
         })
         .await?;
@@ -1275,6 +1434,13 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                             // Usage-only updates can arrive before the final
                             // content or tool arguments. Complete once at EOF.
                             crate::provider::ProviderStreamEvent::Done { .. } => {}
+                            // Provider blocks are not part of this stream's
+                            // turn; text and tool calls already are.
+                            crate::provider::ProviderStreamEvent::ServerToolCall { .. }
+                            | crate::provider::ProviderStreamEvent::ServerToolResult { .. }
+                            | crate::provider::ProviderStreamEvent::TextBlock { .. }
+                            | crate::provider::ProviderStreamEvent::ToolUseBlock { .. }
+                            | crate::provider::ProviderStreamEvent::OpaqueBlock { .. } => {}
                         }
                     }
                     Err(e) => {
@@ -1338,6 +1504,20 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
     /// 4. exactly one terminal event —
     ///    [`MessageStop`](crate::wire::WireStreamEvent::MessageStop) on success,
     ///    [`Error`](crate::wire::WireStreamEvent::Error) on failure.
+    ///
+    /// Provider-executed server tools added with
+    /// [`server_tools`](Self::server_tools) report their activity as
+    /// [`ServerToolCall`](crate::wire::WireStreamEvent::ServerToolCall) and
+    /// [`ServerToolResult`](crate::wire::WireStreamEvent::ServerToolResult)
+    /// events. With the Anthropic Messages codec every finished text block is
+    /// also reported, citations included, as a
+    /// [`TextBlock`](crate::wire::WireStreamEvent::TextBlock), and every client
+    /// tool call as a
+    /// [`ToolUseBlock`](crate::wire::WireStreamEvent::ToolUseBlock). The `block`
+    /// of each of these four events, in arrival order, is what to send back as
+    /// [`ContentBlock::ProviderBlock`](crate::ContentBlock::ProviderBlock)s with
+    /// [`Message::assistant_with_blocks`] in the next request of the
+    /// conversation; a `pause_turn` finish reason is continued the same way.
     ///
     /// Tool-call arguments are reported twice over: incrementally as
     /// [`ToolCallStart`](crate::wire::WireStreamEvent::ToolCallStart) plus
@@ -1410,12 +1590,22 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                 prompt,
                 &resolved.config,
                 tool_definitions.as_deref(),
+                &resolved.server_tools,
             )
         })
         .await?;
 
+        let provider_blocks = resolved.provider_blocks;
         let wire_events = async_stream::stream! {
-            yield WireStreamEvent::message_start(model_str, provider);
+            yield WireStreamEvent::MessageStart {
+                protocol_version: if provider_blocks {
+                    crate::wire::WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS
+                } else {
+                    crate::wire::WIRE_PROTOCOL_VERSION
+                },
+                model: model_str,
+                provider,
+            };
 
             // The assembled `ToolCallEnd` for the call currently streaming.
             // Providers do not delimit tool calls explicitly, so a call is
@@ -1436,6 +1626,12 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                         break;
                     }
                 };
+
+                // Without the opt-in a stream keeps exactly the version 1
+                // event set, which older clients can parse.
+                if !provider_blocks && chunk.is_provider_block_event() {
+                    continue;
+                }
 
                 match chunk {
                     crate::provider::ProviderStreamEvent::Text(text) => {
@@ -1469,6 +1665,26 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                         yield WireStreamEvent::ToolCallDelta { id, arguments };
                     }
 
+                    crate::provider::ProviderStreamEvent::ServerToolCall { index, id, name, input, block } => {
+                        yield WireStreamEvent::ServerToolCall { index, id, name, input, block };
+                    }
+
+                    crate::provider::ProviderStreamEvent::ServerToolResult { index, tool_use_id, block } => {
+                        yield WireStreamEvent::ServerToolResult { index, tool_use_id, block };
+                    }
+
+                    crate::provider::ProviderStreamEvent::TextBlock { index, block } => {
+                        yield WireStreamEvent::TextBlock { index, block };
+                    }
+
+                    crate::provider::ProviderStreamEvent::ToolUseBlock { index, id, block } => {
+                        yield WireStreamEvent::ToolUseBlock { index, id, block };
+                    }
+
+                    crate::provider::ProviderStreamEvent::OpaqueBlock { index, block } => {
+                        yield WireStreamEvent::OpaqueBlock { index, block };
+                    }
+
                     crate::provider::ProviderStreamEvent::Done {
                         finish_reason: reason,
                         usage: reported,
@@ -1492,6 +1708,17 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
             }
 
             if failed {
+                return;
+            }
+
+            // A stream that opted in to provider blocks hands its client a turn
+            // to replay; one that ended before the provider said why it stopped
+            // was cut short and must not pass for a complete turn.
+            if provider_blocks && finish_reason.is_none() {
+                yield WireStreamEvent::error(&Error::IncompleteStream {
+                    provider,
+                    message: "the stream ended without a stop reason".to_string(),
+                });
                 return;
             }
 
@@ -1587,17 +1814,26 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
             .as_ref()
             .expect("prompt-ready request builder must contain a prompt");
 
-        ensure_streamable(&resolved.tool_registry, &resolved.definition_only_tools)?;
+        ensure_streamable(
+            &resolved.tool_registry,
+            &resolved.definition_only_tools,
+            &resolved.server_tools,
+        )?;
 
-        crate::retry::with_retry(&resolved.retry_config, "stream", || {
+        let stream = crate::retry::with_retry(&resolved.retry_config, "stream", || {
             self.client.generate_stream_inner(
                 resolved.model.clone(),
                 prompt,
                 &resolved.config,
                 None,
+                &[],
             )
         })
-        .await
+        .await?;
+        Ok(without_provider_blocks_unless(
+            resolved.provider_blocks,
+            stream,
+        ))
     }
 
     /// Stream internally and return one complete [`Response`].
@@ -1646,7 +1882,11 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
             .as_ref()
             .expect("prompt-ready request builder must contain a prompt");
 
-        ensure_streamable(&resolved.tool_registry, &resolved.definition_only_tools)?;
+        ensure_streamable(
+            &resolved.tool_registry,
+            &resolved.definition_only_tools,
+            &resolved.server_tools,
+        )?;
 
         let model_str = resolved.model.as_str().to_string();
         let provider = resolved.model.provider();
@@ -1657,6 +1897,7 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
                 prompt,
                 &resolved.config,
                 None,
+                &[],
             )
         })
         .await?;
@@ -1698,15 +1939,38 @@ impl<'a, ClientModelState> RequestBuilder<'a, PromptReady, ModelReady, ClientMod
     }
 }
 
+/// Drop the replayable provider-block events from a raw stream unless the
+/// caller opted in, so a stream that did not ask for them is unchanged.
+fn without_provider_blocks_unless(
+    provider_blocks: bool,
+    stream: Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>,
+) -> Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>> {
+    if provider_blocks {
+        return stream;
+    }
+    Box::pin(stream.filter(|event| {
+        futures::future::ready(!matches!(event, Ok(event) if event.is_provider_block_event()))
+    }))
+}
+
 /// Reject a streaming request when tools are in play.
 ///
 /// Streaming has no way to execute a tool loop, since that requires issuing
 /// follow-up requests. Failing loudly is better than quietly dropping tools the
-/// caller registered.
+/// caller registered. Server tools need no loop, but these streams have no
+/// event for the blocks they produce, so they are refused too.
 fn ensure_streamable(
     tool_registry: &ToolRegistry,
     definition_only_tools: &[ToolDefinition],
+    server_tools: &[ServerToolDefinition],
 ) -> Result<()> {
+    if !server_tools.is_empty() {
+        return Err(Error::InvalidRequest(
+            "Server tools are only supported by stream_wire_events(), generate_once() \
+             and the generate methods; this stream cannot carry their blocks."
+                .into(),
+        ));
+    }
     if tool_registry.is_empty() && definition_only_tools.is_empty() {
         return Ok(());
     }

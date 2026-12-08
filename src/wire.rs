@@ -51,6 +51,16 @@
 //! | `tool_call_delta` | [`WireStreamEvent::ToolCallDelta`] | A fragment of that call's JSON arguments. |
 //! | `tool_call_end` | [`WireStreamEvent::ToolCallEnd`] | The call is complete, with its arguments assembled. |
 //! | `tool_result` | [`WireStreamEvent::ToolResult`] | The output of executing a tool call. |
+//! | `server_tool_call` | [`WireStreamEvent::ServerToolCall`] | A provider-executed tool call, with its replayable block. |
+//! | `server_tool_result` | [`WireStreamEvent::ServerToolResult`] | A provider-executed tool's result block, verbatim. |
+//! | `text_block` | [`WireStreamEvent::TextBlock`] | A finished text block as the provider sent it, citations included. |
+//! | `tool_use_block` | [`WireStreamEvent::ToolUseBlock`] | A finished client `tool_use` block as the provider sent it. |
+//! | `opaque_block` | [`WireStreamEvent::OpaqueBlock`] | A finished block the SDK does not interpret (signed or redacted thinking), for replay only. |
+//!
+//! The last five are *provider-block events*. They are sent only when the
+//! request opts in with
+//! [`RequestBuilder::provider_blocks`](crate::RequestBuilder::provider_blocks)
+//! or advertises server tools; see [versioning](#the-variant-names-are-a-compatibility-surface).
 //! | `usage` | [`WireStreamEvent::Usage`] | Token counts for the generation. |
 //! | `message_stop` | [`WireStreamEvent::MessageStop`] | Terminal event of a successful stream. |
 //! | `turn_complete` | [`WireStreamEvent::TurnComplete`] | An assembled [`ConversationTurn`], for history. |
@@ -66,19 +76,29 @@
 //! - **Renaming or removing a `"type"` value, or renaming a field, is a
 //!   breaking change** and will only happen in a major (pre-1.0: minor) release,
 //!   with a changelog entry.
-//! - **Adding a variant, or adding an optional field to an existing variant, is
-//!   additive** and can happen in a patch or minor release. Both
-//!   [`WireStreamEvent`] and [`WireErrorKind`] are `#[non_exhaustive]`, and
-//!   unknown [`WireErrorKind`] values deserialize into
-//!   [`WireErrorKind::Other`], so a client compiled against an older version
-//!   keeps parsing streams from a newer server. Match with a `_ => {}` arm and
-//!   ignore what you do not recognize.
+//! - **Adding an optional field to an existing variant is additive** and can
+//!   happen in a patch or minor release: deserializers ignore fields they do
+//!   not know. Unknown [`WireErrorKind`] values deserialize into
+//!   [`WireErrorKind::Other`] for the same reason.
+//! - **Adding a variant is not transparent to an older client.**
+//!   [`WireStreamEvent`] is `#[non_exhaustive]`, which only keeps Rust `match`
+//!   statements compiling; serde rejects a `"type"` tag the receiving build
+//!   does not know, so an older client fails to parse the new event. New
+//!   variants are therefore only ever emitted under an explicit opt-in, and a
+//!   stream that carries them announces a higher protocol version.
 //!
-//! [`WIRE_PROTOCOL_VERSION`] names the current revision of this contract and is
-//! carried on every [`WireStreamEvent::MessageStart`]. It is bumped only when
-//! the *framing* changes in a way a client must react to — not for additive
-//! variants. A client that sees a `protocol_version` it does not understand
-//! should refuse the stream rather than guess.
+//! [`WIRE_PROTOCOL_VERSION`] names the revision of this contract that a default
+//! stream speaks, and is carried on every [`WireStreamEvent::MessageStart`]. A
+//! stream that opted in to provider-block events announces
+//! [`WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS`] instead, so a client that does not
+//! know those events refuses the stream up front rather than failing on its
+//! first unknown event. A client that sees a `protocol_version` it does not
+//! understand should refuse the stream rather than guess.
+//!
+//! | Version | Meaning |
+//! | --- | --- |
+//! | 1 | The original event set, and every stream that does not opt in. A `message_start` without `protocol_version` is version 1. |
+//! | 2 | Version 1 plus the provider-block events (`server_tool_call`, `server_tool_result`, `text_block`, `tool_use_block`, `opaque_block`). Sent only on opt-in. |
 //!
 //! # Cancellation
 //!
@@ -143,9 +163,11 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ProviderKind};
-use crate::message::{ConversationTurn, Message, Response, StreamEvent, ToolCall, Usage};
+use crate::message::{
+    ContentBlock, ConversationTurn, Message, RedactedBlock, Response, StreamEvent, ToolCall, Usage,
+};
 
-/// The revision of the [`WireStreamEvent`] framing this build speaks.
+/// The revision of the [`WireStreamEvent`] framing a default stream speaks.
 ///
 /// Carried on every [`WireStreamEvent::MessageStart`] so a client can check the
 /// contract before consuming a stream. See the
@@ -153,8 +175,14 @@ use crate::message::{ConversationTurn, Message, Response, StreamEvent, ToolCall,
 /// for when this is bumped.
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
 
+/// The revision a stream announces when it carries provider-block events.
+///
+/// See the [module documentation](self#the-variant-names-are-a-compatibility-surface).
+pub const WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS: u32 = 2;
+
+/// The version of a `message_start` written before the field existed.
 fn default_protocol_version() -> u32 {
-    WIRE_PROTOCOL_VERSION
+    1
 }
 
 /// A stream event in its serializable, over-the-wire form.
@@ -173,7 +201,11 @@ fn default_protocol_version() -> u32 {
 ///
 /// This enum is `#[non_exhaustive]`: new event types are additive, so match
 /// with a catch-all arm.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// The `Debug` output of the server-tool and citation events names the block
+/// types only: their contents (search results, encrypted fields, quoted text)
+/// are never written to logs.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum WireStreamEvent {
@@ -181,8 +213,8 @@ pub enum WireStreamEvent {
     MessageStart {
         /// Revision of the wire framing the sender speaks.
         ///
-        /// Defaults to [`WIRE_PROTOCOL_VERSION`] when absent, so payloads
-        /// written before this field existed still parse.
+        /// Defaults to 1 when absent: payloads written before this field
+        /// existed are version 1 streams.
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
         /// Model identifier the request was routed to.
@@ -234,6 +266,90 @@ pub enum WireStreamEvent {
         id: String,
         /// Serialized tool output.
         result: String,
+    },
+
+    /// A provider-executed server tool call, such as a web search.
+    ///
+    /// The provider ran the tool itself; nothing is left to execute. Emitted
+    /// when the call's block closes, so `input` is complete.
+    ServerToolCall {
+        /// The block's position in the assistant message.
+        index: u32,
+        /// Provider-assigned call identifier.
+        id: String,
+        /// Name of the server tool, e.g. `web_search`.
+        name: String,
+        /// The assembled input: `{}` when none was streamed, or the raw text as
+        /// a JSON string when the streamed fragments did not parse.
+        input: serde_json::Value,
+        /// The provider's block, ready to send back in a later request with
+        /// [`Message::assistant_with_blocks`].
+        block: serde_json::Value,
+    },
+
+    /// The result of a provider-executed server tool, as the provider sent it.
+    ///
+    /// Read web search results out of `block` with
+    /// [`WebSearchOutcome`](crate::web_search::WebSearchOutcome).
+    ServerToolResult {
+        /// The block's position in the assistant message.
+        index: u32,
+        /// Identifier of the server tool call this result answers.
+        tool_use_id: String,
+        /// The whole result block, verbatim, encrypted fields included, ready
+        /// to send back in a later request.
+        block: serde_json::Value,
+    },
+
+    /// A text block has finished; this is the block as the provider sent it.
+    ///
+    /// Emitted at the end of every text block, cited or not, after its last
+    /// [`TextDelta`](WireStreamEvent::TextDelta). The deltas are for display;
+    /// this is what to send back. `block` is
+    /// `{"type":"text","text": <the whole text>, "citations": [...]}` plus any
+    /// other field the block started with. `citations` holds the raw citation
+    /// objects in arrival order, duplicates and encrypted fields kept, and is
+    /// present only when there are any, so each passage keeps its own sources.
+    /// Read web citations with
+    /// [`WebSearchCitation`](crate::web_search::WebSearchCitation).
+    ///
+    /// Only the Anthropic Messages codec emits this.
+    TextBlock {
+        /// The block's position in the assistant message.
+        index: u32,
+        /// The replayable text block.
+        block: serde_json::Value,
+    },
+
+    /// A client `tool_use` block has finished; this is the block as the
+    /// provider sent it, with its streamed input assembled.
+    ///
+    /// Emitted after the call's [`ToolCallDelta`](WireStreamEvent::ToolCallDelta)s.
+    /// [`ToolCallEnd`](WireStreamEvent::ToolCallEnd) still reports the call;
+    /// this carries every field the provider sent (for example `caller`), so
+    /// the turn replays unchanged. Only the Anthropic Messages codec emits
+    /// this.
+    ToolUseBlock {
+        /// The block's position in the assistant message.
+        index: u32,
+        /// Provider-assigned call identifier.
+        id: String,
+        /// The replayable `tool_use` block.
+        block: serde_json::Value,
+    },
+
+    /// A finished provider block the SDK does not interpret: signed `thinking`
+    /// or `redacted_thinking`.
+    ///
+    /// Opaque on purpose: its content is never surfaced as text or logged.
+    /// Send `block` back unchanged, in its place, in a later request of the
+    /// same turn (a tool round or a `pause_turn` continuation). Only the
+    /// Anthropic Messages codec emits this.
+    OpaqueBlock {
+        /// The block's position in the assistant message.
+        index: u32,
+        /// The replayable block, verbatim.
+        block: serde_json::Value,
     },
 
     /// Token usage and optional provider-reported cost for the generation.
@@ -307,6 +423,11 @@ impl WireStreamEvent {
             Self::ToolCallDelta { .. } => "tool_call_delta",
             Self::ToolCallEnd { .. } => "tool_call_end",
             Self::ToolResult { .. } => "tool_result",
+            Self::ServerToolCall { .. } => "server_tool_call",
+            Self::ServerToolResult { .. } => "server_tool_result",
+            Self::TextBlock { .. } => "text_block",
+            Self::ToolUseBlock { .. } => "tool_use_block",
+            Self::OpaqueBlock { .. } => "opaque_block",
             Self::Usage { .. } => "usage",
             Self::MessageStop { .. } => "message_stop",
             Self::TurnComplete { .. } => "turn_complete",
@@ -320,6 +441,98 @@ impl WireStreamEvent {
     /// [`Error`]: WireStreamEvent::Error
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::MessageStop { .. } | Self::Error { .. })
+    }
+}
+
+impl std::fmt::Debug for WireStreamEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MessageStart {
+                protocol_version,
+                model,
+                provider,
+            } => f
+                .debug_struct("MessageStart")
+                .field("protocol_version", protocol_version)
+                .field("model", model)
+                .field("provider", provider)
+                .finish(),
+            Self::TextDelta { text } => f.debug_struct("TextDelta").field("text", text).finish(),
+            Self::ToolCallStart { id, name } => f
+                .debug_struct("ToolCallStart")
+                .field("id", id)
+                .field("name", name)
+                .finish(),
+            Self::ToolCallDelta { id, arguments } => f
+                .debug_struct("ToolCallDelta")
+                .field("id", id)
+                .field("arguments", arguments)
+                .finish(),
+            Self::ToolCallEnd {
+                id,
+                name,
+                arguments,
+            } => f
+                .debug_struct("ToolCallEnd")
+                .field("id", id)
+                .field("name", name)
+                .field("arguments", arguments)
+                .finish(),
+            Self::ToolResult { id, result } => f
+                .debug_struct("ToolResult")
+                .field("id", id)
+                .field("result", result)
+                .finish(),
+            Self::ServerToolCall {
+                index,
+                id,
+                name,
+                block,
+                ..
+            } => f
+                .debug_struct("ServerToolCall")
+                .field("index", index)
+                .field("id", id)
+                .field("name", name)
+                .field("input", &"<redacted>")
+                .field("block", &RedactedBlock(block))
+                .finish(),
+            Self::ServerToolResult {
+                index,
+                tool_use_id,
+                block,
+            } => f
+                .debug_struct("ServerToolResult")
+                .field("index", index)
+                .field("tool_use_id", tool_use_id)
+                .field("block", &RedactedBlock(block))
+                .finish(),
+            Self::TextBlock { index, block } => f
+                .debug_struct("TextBlock")
+                .field("index", index)
+                .field("block", &RedactedBlock(block))
+                .finish(),
+            Self::ToolUseBlock { index, id, block } => f
+                .debug_struct("ToolUseBlock")
+                .field("index", index)
+                .field("id", id)
+                .field("block", &RedactedBlock(block))
+                .finish(),
+            Self::OpaqueBlock { index, block } => f
+                .debug_struct("OpaqueBlock")
+                .field("index", index)
+                .field("block", &RedactedBlock(block))
+                .finish(),
+            Self::Usage { usage } => f.debug_struct("Usage").field("usage", usage).finish(),
+            Self::MessageStop { finish_reason } => f
+                .debug_struct("MessageStop")
+                .field("finish_reason", finish_reason)
+                .finish(),
+            Self::TurnComplete { turn } => {
+                f.debug_struct("TurnComplete").field("turn", turn).finish()
+            }
+            Self::Error { error } => f.debug_struct("Error").field("error", error).finish(),
+        }
     }
 }
 
@@ -507,6 +720,8 @@ pub enum WireErrorKind {
     Http,
     /// The stream itself failed partway through.
     Stream,
+    /// The stream ended before the provider finished the response.
+    IncompleteStream,
     /// The request timed out.
     Timeout,
     /// The provider does not support tool calling.
@@ -544,6 +759,7 @@ impl WireErrorKind {
             Self::Serialization => "serialization",
             Self::Http => "http",
             Self::Stream => "stream",
+            Self::IncompleteStream => "incomplete_stream",
             Self::Timeout => "timeout",
             Self::ToolProviderUnsupported => "tool_provider_unsupported",
             Self::ToolArguments => "tool_arguments",
@@ -571,6 +787,7 @@ impl From<&str> for WireErrorKind {
             "serialization" => Self::Serialization,
             "http" => Self::Http,
             "stream" => Self::Stream,
+            "incomplete_stream" => Self::IncompleteStream,
             "timeout" => Self::Timeout,
             "tool_provider_unsupported" => Self::ToolProviderUnsupported,
             "tool_arguments" => Self::ToolArguments,
@@ -615,6 +832,18 @@ impl PendingToolCall {
 /// operating on events that arrived over a network rather than on a live
 /// provider connection.
 ///
+/// A stream that carried server-tool activity
+/// ([`ServerToolCall`](WireStreamEvent::ServerToolCall) /
+/// [`ServerToolResult`](WireStreamEvent::ServerToolResult)), cited text or an
+/// [`OpaqueBlock`](WireStreamEvent::OpaqueBlock) is rebuilt from its
+/// replayable blocks ([`TextBlock`](WireStreamEvent::TextBlock),
+/// [`ToolUseBlock`](WireStreamEvent::ToolUseBlock), the opaque and the
+/// server-tool events),
+/// ordered by their block `index` (the provider's content order, not the order
+/// blocks finished in), as [`Message::assistant_with_blocks`] builds it, so the
+/// turn can be sent back unchanged with every citation in place. Other streams
+/// are rebuilt from text deltas and tool-call events as before.
+///
 /// Unlike `stream_accumulated`, this *does* reassemble tool calls: fragments
 /// from [`ToolCallStart`](WireStreamEvent::ToolCallStart) /
 /// [`ToolCallDelta`](WireStreamEvent::ToolCallDelta) /
@@ -655,6 +884,11 @@ pub struct StreamAccumulator {
     model: Option<String>,
     provider: Option<ProviderKind>,
     text: String,
+    /// Replayable provider blocks in arrival order.
+    blocks: Vec<(u32, serde_json::Value)>,
+    /// Whether the stream carried server-tool activity, citations or opaque
+    /// blocks, which only the replayable blocks preserve.
+    keep_blocks: bool,
     tool_calls: Vec<ToolCall>,
     pending_tool_call: Option<PendingToolCall>,
     tool_results: Vec<Message>,
@@ -662,6 +896,37 @@ pub struct StreamAccumulator {
     finish_reason: Option<String>,
     error: Option<WireError>,
     stopped: bool,
+}
+
+/// Put replayable blocks in their final order: by the provider's block index,
+/// which is the order of the message's content, not the order blocks finished.
+///
+/// The indices must be exactly `0..n`: a repeated index is
+/// [`WireErrorKind::Stream`], and a missing one (a block that never finished,
+/// or one the stream does not carry) is [`WireErrorKind::IncompleteStream`].
+fn ordered_blocks(
+    mut blocks: Vec<(u32, serde_json::Value)>,
+) -> std::result::Result<Vec<ContentBlock>, WireError> {
+    blocks.sort_by_key(|(index, _)| *index);
+    for (position, (index, _)) in blocks.iter().enumerate() {
+        let expected = u32::try_from(position).unwrap_or(u32::MAX);
+        if *index < expected {
+            return Err(WireError::new(
+                WireErrorKind::Stream,
+                format!("content block {index} was reported twice"),
+            ));
+        }
+        if *index > expected {
+            return Err(WireError::new(
+                WireErrorKind::IncompleteStream,
+                format!("content block {expected} is missing from the stream"),
+            ));
+        }
+    }
+    Ok(blocks
+        .into_iter()
+        .map(|(_, block)| ContentBlock::ProviderBlock { block })
+        .collect())
 }
 
 impl StreamAccumulator {
@@ -714,6 +979,27 @@ impl StreamAccumulator {
             }
 
             WireStreamEvent::TextDelta { text } => self.text.push_str(&text),
+
+            WireStreamEvent::ServerToolCall { index, block, .. }
+            | WireStreamEvent::ServerToolResult { index, block, .. } => {
+                self.blocks.push((index, block));
+                self.keep_blocks = true;
+            }
+
+            WireStreamEvent::TextBlock { index, block } => {
+                self.keep_blocks |= block
+                    .get("citations")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|citations| !citations.is_empty());
+                self.blocks.push((index, block));
+            }
+
+            WireStreamEvent::ToolUseBlock { index, block, .. } => self.blocks.push((index, block)),
+
+            WireStreamEvent::OpaqueBlock { index, block } => {
+                self.blocks.push((index, block));
+                self.keep_blocks = true;
+            }
 
             WireStreamEvent::ToolCallStart { id, name } => {
                 self.flush_pending_tool_call();
@@ -820,6 +1106,9 @@ impl StreamAccumulator {
     ///   model and provider a [`Response`] requires are unknown.
     /// - [`WireErrorKind::Stream`] if no terminal event was seen, meaning the
     ///   stream was cut short rather than finished.
+    /// - For a turn rebuilt from replayable blocks, [`WireErrorKind::Stream`]
+    ///   if two blocks share an index, and [`WireErrorKind::IncompleteStream`]
+    ///   if an index between them is missing.
     pub fn finish(mut self) -> std::result::Result<Response, WireError> {
         if let Some(error) = self.error {
             return Err(error);
@@ -842,8 +1131,16 @@ impl StreamAccumulator {
             ));
         }
 
-        let mut assistant = Message::assistant(self.text);
-        assistant.tool_calls = self.tool_calls;
+        // A turn with server-tool blocks keeps them in order with its text, so
+        // it can be sent back as is. Any other stream rebuilds the plain text
+        // message it always has.
+        let assistant = if self.keep_blocks {
+            Message::assistant_with_blocks(ordered_blocks(self.blocks)?)
+        } else {
+            let mut assistant = Message::assistant(self.text);
+            assistant.tool_calls = self.tool_calls;
+            assistant
+        };
 
         let mut messages = vec![assistant];
         messages.extend(self.tool_results);
@@ -971,6 +1268,66 @@ mod tests {
                 id: "call_1".to_string(),
                 result: "{\"celsius\":21}".to_string(),
             },
+            WireStreamEvent::ServerToolCall {
+                index: 0,
+                id: "srvtoolu_1".to_string(),
+                name: "web_search".to_string(),
+                input: serde_json::json!({ "query": "example query" }),
+                block: serde_json::json!({
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": { "query": "example query" }
+                }),
+            },
+            WireStreamEvent::ServerToolResult {
+                index: 1,
+                tool_use_id: "srvtoolu_1".to_string(),
+                block: serde_json::json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [{
+                        "type": "web_search_result",
+                        "url": "https://example.com/page",
+                        "title": "Example page",
+                        "encrypted_content": "opaque-content",
+                        "page_age": "1 day ago"
+                    }]
+                }),
+            },
+            WireStreamEvent::TextBlock {
+                index: 2,
+                block: serde_json::json!({
+                    "type": "text",
+                    "text": "The page says so.",
+                    "citations": [{
+                        "type": "web_search_result_location",
+                        "url": "https://example.com/page",
+                        "title": "Example page",
+                        "cited_text": "An example passage.",
+                        "encrypted_index": "opaque-index"
+                    }]
+                }),
+            },
+            WireStreamEvent::ToolUseBlock {
+                index: 3,
+                id: "toolu_1".to_string(),
+                block: serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "lookup",
+                    "input": { "key": "example query" },
+                    "caller": { "type": "direct" }
+                }),
+            },
+            WireStreamEvent::OpaqueBlock {
+                index: 0,
+                block: serde_json::json!({
+                    "type": "thinking",
+                    "thinking": "secret-thinking",
+                    "signature": "secret-signature"
+                }),
+            },
             WireStreamEvent::Usage {
                 usage: sample_usage(),
             },
@@ -1000,6 +1357,11 @@ mod tests {
             WireStreamEvent::ToolCallDelta { .. } => "tool_call_delta",
             WireStreamEvent::ToolCallEnd { .. } => "tool_call_end",
             WireStreamEvent::ToolResult { .. } => "tool_result",
+            WireStreamEvent::ServerToolCall { .. } => "server_tool_call",
+            WireStreamEvent::ServerToolResult { .. } => "server_tool_result",
+            WireStreamEvent::TextBlock { .. } => "text_block",
+            WireStreamEvent::ToolUseBlock { .. } => "tool_use_block",
+            WireStreamEvent::OpaqueBlock { .. } => "opaque_block",
             WireStreamEvent::Usage { .. } => "usage",
             WireStreamEvent::MessageStop { .. } => "message_stop",
             WireStreamEvent::TurnComplete { .. } => "turn_complete",
@@ -1142,9 +1504,15 @@ mod tests {
         )
         .expect("legacy payload should still parse");
 
+        // A payload from before the field existed is a version 1 stream, not
+        // whatever version this build speaks.
         assert_eq!(
             parsed,
-            WireStreamEvent::message_start("gpt-4o-mini", ProviderKind::OpenAI)
+            WireStreamEvent::MessageStart {
+                protocol_version: 1,
+                model: "gpt-4o-mini".to_string(),
+                provider: ProviderKind::OpenAI,
+            }
         );
     }
 
@@ -1192,6 +1560,10 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>("{").expect_err("invalid JSON"),
             ),
             Error::Stream("truncated".into()),
+            Error::IncompleteStream {
+                provider,
+                message: "no message_stop".into(),
+            },
             Error::Timeout { provider },
             Error::ToolProviderUnsupported { provider },
             Error::ToolArguments {
@@ -1458,6 +1830,119 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_contains_provider_block_contents() {
+        // Catches: search results, encrypted fields, queries or cited text
+        // reaching logs through a derived Debug impl.
+        for event in every_variant() {
+            let printed = format!("{event:?}");
+            for secret in [
+                "opaque-content",
+                "opaque-index",
+                "example query",
+                "An example passage.",
+                "The page says so.",
+                "https://example.com/page",
+                "secret-thinking",
+                "secret-signature",
+            ] {
+                assert!(
+                    !printed.contains(secret),
+                    "{} leaks {secret:?}: {printed}",
+                    event.tag()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accumulator_keeps_server_tool_blocks_in_order_for_replay() {
+        // Catches: a proxy client losing the blocks it must send back,
+        // reordering them, or dropping a passage's citations.
+        let text = |text: &str| serde_json::json!({ "type": "text", "text": text });
+        let cited = serde_json::json!({
+            "type": "text", "text": "Found it.",
+            "citations": [{ "type": "char_location", "cited_text": "x" }]
+        });
+        let call = serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+            "input": { "query": "q" }
+        });
+        let result = serde_json::json!({
+            "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []
+        });
+        let mut accumulator = StreamAccumulator::new();
+        for event in [
+            WireStreamEvent::message_start("claude-sonnet-4-6", ProviderKind::Anthropic),
+            WireStreamEvent::TextDelta {
+                text: "Let me check.".into(),
+            },
+            WireStreamEvent::TextBlock {
+                index: 0,
+                block: text("Let me check."),
+            },
+            WireStreamEvent::ServerToolCall {
+                index: 1,
+                id: "srvtoolu_1".into(),
+                name: "web_search".into(),
+                input: serde_json::json!({ "query": "q" }),
+                block: call.clone(),
+            },
+            WireStreamEvent::ServerToolResult {
+                index: 2,
+                tool_use_id: "srvtoolu_1".into(),
+                block: result.clone(),
+            },
+            WireStreamEvent::TextDelta {
+                text: "Found it.".into(),
+            },
+            WireStreamEvent::TextBlock {
+                index: 3,
+                block: cited.clone(),
+            },
+            WireStreamEvent::MessageStop {
+                finish_reason: Some("end_turn".into()),
+            },
+        ] {
+            accumulator.push(event).expect("event should be absorbed");
+        }
+
+        let response = accumulator.finish().expect("stream was well formed");
+        assert_eq!(
+            response.messages[0],
+            Message::assistant_with_blocks(
+                [text("Let me check."), call, result, cited]
+                    .into_iter()
+                    .map(|block| ContentBlock::ProviderBlock { block })
+                    .collect(),
+            )
+        );
+        assert_eq!(response.text(), "Let me check.Found it.");
+    }
+
+    #[test]
+    fn accumulator_rebuilds_a_plain_text_stream_as_before() {
+        // Catches: every Anthropic stream (which now always carries text_block
+        // events) turning into a provider-block message.
+        let mut accumulator = StreamAccumulator::new();
+        for event in [
+            WireStreamEvent::message_start("claude-sonnet-4-6", ProviderKind::Anthropic),
+            WireStreamEvent::TextDelta { text: "Hi.".into() },
+            WireStreamEvent::TextBlock {
+                index: 0,
+                block: serde_json::json!({ "type": "text", "text": "Hi." }),
+            },
+            WireStreamEvent::MessageStop {
+                finish_reason: Some("end_turn".into()),
+            },
+        ] {
+            accumulator.push(event).expect("event should be absorbed");
+        }
+
+        let response = accumulator.finish().expect("stream was well formed");
+        assert_eq!(response.messages[0], Message::assistant("Hi."));
+    }
+
+    #[test]
     fn multimodal_turns_survive_the_wire() {
         let turn = ConversationTurn {
             user_message: Message::user_multimodal(vec![
@@ -1472,5 +1957,97 @@ mod tests {
         let json = serde_json::to_string(&event).expect("event should serialize");
         let parsed: WireStreamEvent = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(parsed, event);
+    }
+
+    fn replay_stream(blocks: Vec<(u32, serde_json::Value)>) -> Vec<WireStreamEvent> {
+        let mut events = vec![WireStreamEvent::message_start(
+            "claude-sonnet-4-6",
+            ProviderKind::Anthropic,
+        )];
+        events.extend(
+            blocks
+                .into_iter()
+                .map(|(index, block)| WireStreamEvent::OpaqueBlock { index, block }),
+        );
+        events.push(WireStreamEvent::MessageStop {
+            finish_reason: Some("end_turn".into()),
+        });
+        events
+    }
+
+    #[test]
+    fn accumulated_blocks_follow_their_index_not_their_finishing_order() {
+        // Catches: a block that finishes first being replayed first even
+        // though its index puts it second.
+        let first = serde_json::json!({ "type": "thinking", "thinking": "a", "signature": "s" });
+        let second = serde_json::json!({ "type": "redacted_thinking", "data": "d" });
+        let mut accumulator = StreamAccumulator::new();
+        for event in replay_stream(vec![(1, second.clone()), (0, first.clone())]) {
+            accumulator.push(event).expect("event should be absorbed");
+        }
+        let response = accumulator.finish().expect("stream was well formed");
+        assert_eq!(
+            response.messages[0].content_blocks,
+            vec![
+                ContentBlock::ProviderBlock { block: first },
+                ContentBlock::ProviderBlock { block: second },
+            ]
+        );
+    }
+
+    #[test]
+    fn inconsistent_block_indices_are_rejected() {
+        // Catches: a duplicated or missing block silently producing a turn
+        // that differs from what the provider sent.
+        let block = serde_json::json!({ "type": "redacted_thinking", "data": "d" });
+        for (indices, kind) in [
+            (vec![0, 0], WireErrorKind::Stream),
+            (vec![0, 2], WireErrorKind::IncompleteStream),
+        ] {
+            let mut accumulator = StreamAccumulator::new();
+            for event in replay_stream(
+                indices
+                    .iter()
+                    .map(|index| (*index, block.clone()))
+                    .collect(),
+            ) {
+                accumulator.push(event).expect("event should be absorbed");
+            }
+            let error = accumulator
+                .finish()
+                .expect_err("the indices are inconsistent");
+            assert_eq!(error.kind, kind, "{indices:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_with_only_cited_text_keeps_its_blocks() {
+        // Catches: citations lost from a replayed turn because no server-tool
+        // event marked the stream as one to keep block for block.
+        let cited = serde_json::json!({
+            "type": "text", "text": "Cited.",
+            "citations": [{ "type": "char_location", "cited_text": "c", "document_index": 0 }]
+        });
+        let mut accumulator = StreamAccumulator::new();
+        for event in [
+            WireStreamEvent::message_start("claude-sonnet-4-6", ProviderKind::Anthropic),
+            WireStreamEvent::TextDelta {
+                text: "Cited.".into(),
+            },
+            WireStreamEvent::TextBlock {
+                index: 0,
+                block: cited.clone(),
+            },
+            WireStreamEvent::MessageStop {
+                finish_reason: Some("end_turn".into()),
+            },
+        ] {
+            accumulator.push(event).expect("event should be absorbed");
+        }
+        let response = accumulator.finish().expect("stream was well formed");
+        assert_eq!(
+            response.messages[0].content_blocks,
+            vec![ContentBlock::ProviderBlock { block: cited }]
+        );
     }
 }

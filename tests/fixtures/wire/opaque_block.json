@@ -1,0 +1,9 @@
+{
+  "block": {
+    "signature": "secret-signature",
+    "thinking": "secret-thinking",
+    "type": "thinking"
+  },
+  "index": 0,
+  "type": "opaque_block"
+}

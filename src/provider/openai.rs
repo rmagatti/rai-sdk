@@ -92,16 +92,14 @@ impl OpenAIProvider {
         })
     }
 
-    /// Generate a completion (non-streaming).
+    /// Generate a completion (non-streaming) without server tools.
+    ///
+    /// Equivalent to [`generate_with_server_tools`](Self::generate_with_server_tools)
+    /// with no server tools.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Http`] if the request cannot be sent,
-    /// [`Error::Auth`]/[`Error::RateLimit`]/[`Error::InvalidRequest`]/[`Error::Request`]
-    /// depending on the status code OpenAI replies with, and [`Error::Request`]
-    /// if the response contains no choices or a tool call with unparseable
-    /// arguments.
-    #[instrument(skip(self, prompt, config))]
+    /// Same as [`generate_with_server_tools`](Self::generate_with_server_tools).
     pub async fn generate(
         &self,
         model: &OpenAIModel,
@@ -109,8 +107,38 @@ impl OpenAIProvider {
         config: &crate::generation::GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
     ) -> Result<Response> {
+        self.generate_with_server_tools(model, prompt, config, tool_definitions, &[])
+            .await
+    }
+
+    /// Generate a completion (non-streaming).
+    ///
+    /// Server tools are refused with [`Error::InvalidRequest`]: the SDK's Chat
+    /// Completions codec does not currently encode hosted (server) tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidRequest`] if `server_tools` is non-empty, since
+    /// the SDK's Chat Completions codec does not currently encode hosted
+    /// (server) tools.
+    ///
+    /// Returns [`Error::Http`] if the request cannot be sent,
+    /// [`Error::Auth`]/[`Error::RateLimit`]/[`Error::InvalidRequest`]/[`Error::Request`]
+    /// depending on the status code OpenAI replies with, and [`Error::Request`]
+    /// if the response contains no choices or a tool call with unparseable
+    /// arguments.
+    #[instrument(skip(self, prompt, config))]
+    pub async fn generate_with_server_tools(
+        &self,
+        model: &OpenAIModel,
+        prompt: &Prompt,
+        config: &crate::generation::GenerationConfig,
+        tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[crate::message::ServerToolDefinition],
+    ) -> Result<Response> {
         info!(model = model.as_str(), "Generating completion with OpenAI");
 
+        super::reject_server_tools(ProviderKind::OpenAI, server_tools)?;
         let request = self.build_request(model, prompt, config, false, tool_definitions);
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -138,7 +166,30 @@ impl OpenAIProvider {
         self.parse_response(model, response_body)
     }
 
+    /// Generate a completion (streaming) without server tools.
+    ///
+    /// Equivalent to [`generate_stream_with_server_tools`](Self::generate_stream_with_server_tools)
+    /// with no server tools.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`generate_stream_with_server_tools`](Self::generate_stream_with_server_tools).
+    pub async fn generate_stream(
+        &self,
+        model: &OpenAIModel,
+        prompt: &Prompt,
+        config: &crate::generation::GenerationConfig,
+        tool_definitions: Option<&[ToolDefinition]>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
+    {
+        self.generate_stream_with_server_tools(model, prompt, config, tool_definitions, &[])
+            .await
+    }
+
     /// Generate a completion with streaming.
+    ///
+    /// Server tools are refused with [`Error::InvalidRequest`]: the SDK's Chat
+    /// Completions codec does not currently encode hosted (server) tools.
     ///
     /// The returned stream yields
     /// [`ProviderStreamEvent`](crate::provider::ProviderStreamEvent) values and
@@ -151,14 +202,16 @@ impl OpenAIProvider {
     /// the stream. Transport failures encountered mid-stream are yielded as
     /// [`Error::Stream`] items.
     #[instrument(skip(self, prompt, config))]
-    pub async fn generate_stream(
+    pub async fn generate_stream_with_server_tools(
         &self,
         model: &OpenAIModel,
         prompt: &Prompt,
         config: &crate::generation::GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[crate::message::ServerToolDefinition],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
     {
+        super::reject_server_tools(ProviderKind::OpenAI, server_tools)?;
         let request = self.build_request(model, prompt, config, true, tool_definitions);
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -330,30 +383,45 @@ pub(crate) fn build_chat_request(
         .iter()
         .map(|m| {
             let content = if m.is_multimodal() {
-                Some(OpenAIMessageContent::Blocks(
-                    m.content_blocks
-                        .iter()
-                        .map(|block| match block {
-                            ContentBlock::Text { text } => {
-                                OpenAIContentBlock::Text { text: text.clone() }
-                            }
-                            ContentBlock::Image { source } => {
-                                let url = match source {
-                                    ImageSource::Url { url } => url.clone(),
-                                    ImageSource::Base64 { media_type, data } => {
-                                        format!("data:{media_type};base64,{data}")
-                                    }
-                                };
-                                OpenAIContentBlock::ImageUrl {
-                                    image_url: OpenAIImageUrl { url },
+                let blocks: Vec<_> = m
+                    .content_blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => {
+                            Some(OpenAIContentBlock::Text { text: text.clone() })
+                        }
+                        ContentBlock::Image { source } => {
+                            let url = match source {
+                                ImageSource::Url { url } => url.clone(),
+                                ImageSource::Base64 { media_type, data } => {
+                                    format!("data:{media_type};base64,{data}")
                                 }
+                            };
+                            Some(OpenAIContentBlock::ImageUrl {
+                                image_url: OpenAIImageUrl { url },
+                            })
+                        }
+                                                // A provider's raw text block still carries the answer text;
+                        // any other native block has no Chat Completions form.
+                        ContentBlock::ProviderBlock { .. } => match block.as_text() {
+                            Some(text) => Some(OpenAIContentBlock::Text {
+                                text: text.to_string(),
+                            }),
+                            None => {
+                                debug!("Skipping a provider-native content block for Chat Completions");
+                                None
                             }
-                            _ => unimplemented!(
-                                "Audio, Video, and File blocks are not yet supported for Chat Completions"
-                            ),
-                        })
-                        .collect(),
-                ))
+                        },
+                        // Sent as the message's `tool_calls` instead.
+                        ContentBlock::ToolUse { .. } => None,
+                        ContentBlock::Audio { .. }
+                        | ContentBlock::Video { .. }
+                        | ContentBlock::File { .. } => unimplemented!(
+                            "Audio, Video, and File blocks are not yet supported for Chat Completions"
+                        ),
+                    })
+                    .collect();
+                (!blocks.is_empty()).then_some(OpenAIMessageContent::Blocks(blocks))
             } else if !m.content.is_empty() {
                 Some(OpenAIMessageContent::Text(m.content.clone()))
             } else {
@@ -458,7 +526,7 @@ pub(crate) fn parse_chat_completions_sse<S>(
 where
     S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
 {
-    let mut buffer = String::new();
+    let mut buffer = super::SseBuffer::default();
 
     async_stream::stream! {
     tokio::pin!(byte_stream);
@@ -469,11 +537,12 @@ where
     'read: while let Some(chunk_result) = byte_stream.next().await {
         match chunk_result {
             Ok(bytes) => {
-                buffer.push_str(&String::from_utf8_lossy(&bytes));
+                if let Err(error) = buffer.push(&bytes) {
+                    yield Err(error);
+                    return;
+                }
 
-                while let Some(event_end) = buffer.find("\n\n") {
-                    let event = buffer[..event_end].to_string();
-                    buffer = buffer[event_end + 2..].to_string();
+                while let Some(event) = buffer.next_event() {
 
                     for line in event.lines() {
                         if let Some(field) = line.strip_prefix("data:") {
@@ -800,5 +869,51 @@ mod tests {
             request.response_format,
             Some(OpenAIResponseFormat::JsonSchema { .. })
         ));
+    }
+
+    #[test]
+    fn a_replayed_provider_turn_renders_as_text_and_tool_calls() {
+        // Catches: a panic, or provider-native blocks leaking into a Chat
+        // Completions body, when a turn from the Messages codec is sent here.
+        let turn = Message::assistant_with_blocks(vec![
+            ContentBlock::ProviderBlock {
+                block: serde_json::json!({ "type": "thinking", "thinking": "t", "signature": "s" }),
+            },
+            ContentBlock::ProviderBlock {
+                block: serde_json::json!({ "type": "text", "text": "Checking.", "citations": [] }),
+            },
+            ContentBlock::ProviderBlock {
+                block: serde_json::json!({ "type": "server_tool_use", "id": "s1", "name": "web_search", "input": {} }),
+            },
+            ContentBlock::ToolUse {
+                id: "call_1".to_string(),
+                name: "lookup".to_string(),
+                input: serde_json::json!({ "key": "a" }),
+            },
+        ]);
+        let request = build_chat_request(
+            &Prompt::new(vec![Message::user("Hi."), turn]),
+            &GenerationConfig::new(),
+            ChatRequestOptions {
+                model: "gpt-4o-mini",
+                stream: false,
+                tool_definitions: None,
+                drop_sampling_params: false,
+                strict_json_schema: true,
+            },
+        );
+        let body = serde_json::to_value(request).expect("request should serialize");
+        assert_eq!(
+            body["messages"][1],
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "Checking." }],
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"key\":\"a\"}" }
+                }]
+            })
+        );
     }
 }

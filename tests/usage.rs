@@ -76,6 +76,7 @@ fn wire_accumulator_merges_cumulative_partial_snapshots() {
             cache_write_tokens: Some(20),
             cost_usd: Some(0.0),
             upstream_inference_cost_usd: Some(0.0),
+            server_tool_use: None,
         }
     );
 }
@@ -138,6 +139,7 @@ mod chat_completions {
                     cache_write_tokens: Some(20),
                     cost_usd: Some(0.003),
                     upstream_inference_cost_usd: Some(0.002),
+                    server_tool_use: None,
                 }),
             ),
             (
@@ -152,6 +154,7 @@ mod chat_completions {
                     cache_write_tokens: Some(0),
                     cost_usd: Some(0.0),
                     upstream_inference_cost_usd: Some(0.0),
+                    server_tool_use: None,
                 }),
             ),
             // An upstream inference cost alone is not the charge to the account.
@@ -237,6 +240,7 @@ mod chat_completions {
             cache_write_tokens: Some(20),
             cost_usd: Some(0.0),
             upstream_inference_cost_usd: Some(0.0),
+            server_tool_use: None,
         };
         for (client, model) in clients(&server.uri()) {
             let events = common::collect_events(
@@ -552,6 +556,7 @@ mod anthropic {
                     cache_write_tokens: write,
                     cost_usd: cost,
                     upstream_inference_cost_usd: upstream,
+                    server_tool_use: None,
                 }
             );
         }
@@ -611,6 +616,7 @@ mod anthropic {
                 cache_write_tokens: Some(20),
                 cost_usd: include_cost.then_some(0.0),
                 upstream_inference_cost_usd: include_cost.then_some(0.0),
+                server_tool_use: None,
             };
             let response = client
                 .request()

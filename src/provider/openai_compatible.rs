@@ -160,9 +160,35 @@ impl OpenAICompatibleProvider {
         self.capabilities
     }
 
-    /// Generate a completion (non-streaming).
+    /// Generate a completion (non-streaming) without server tools.
+    ///
+    /// Equivalent to [`generate_with_server_tools`](Self::generate_with_server_tools)
+    /// with no server tools.
     ///
     /// # Errors
+    ///
+    /// Same as [`generate_with_server_tools`](Self::generate_with_server_tools).
+    pub async fn generate(
+        &self,
+        model: &OpenAICompatibleModel,
+        prompt: &Prompt,
+        config: &crate::generation::GenerationConfig,
+        tool_definitions: Option<&[ToolDefinition]>,
+    ) -> Result<Response> {
+        self.generate_with_server_tools(model, prompt, config, tool_definitions, &[])
+            .await
+    }
+
+    /// Generate a completion (non-streaming).
+    ///
+    /// Server tools are refused with [`Error::InvalidRequest`]: the SDK's Chat
+    /// Completions codec does not currently encode hosted (server) tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidRequest`] if `server_tools` is non-empty, since
+    /// the SDK's Chat Completions codec does not currently encode hosted
+    /// (server) tools.
     ///
     /// Returns [`Error::CapabilityUnsupported`] when the request needs tool
     /// calling or structured output and the endpoint cannot provide it,
@@ -172,12 +198,13 @@ impl OpenAICompatibleProvider {
     /// [`Error::Request`] if the response contains no choices or a tool call
     /// with unparseable arguments.
     #[instrument(skip(self, prompt, config))]
-    pub async fn generate(
+    pub async fn generate_with_server_tools(
         &self,
         model: &OpenAICompatibleModel,
         prompt: &Prompt,
         config: &crate::generation::GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[crate::message::ServerToolDefinition],
     ) -> Result<Response> {
         info!(
             model = model.as_str(),
@@ -188,6 +215,7 @@ impl OpenAICompatibleProvider {
         let requested = RequestedCapabilities::of(config, tool_definitions);
         self.check_declared_capabilities(requested)?;
 
+        super::reject_server_tools(ProviderKind::OpenAICompatible, server_tools)?;
         let request = self.build_request(model, prompt, config, false, tool_definitions);
         let url = self.chat_completions_url();
 
@@ -208,7 +236,30 @@ impl OpenAICompatibleProvider {
         self.parse_response(model, response_body)
     }
 
+    /// Generate a completion (streaming) without server tools.
+    ///
+    /// Equivalent to [`generate_stream_with_server_tools`](Self::generate_stream_with_server_tools)
+    /// with no server tools.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`generate_stream_with_server_tools`](Self::generate_stream_with_server_tools).
+    pub async fn generate_stream(
+        &self,
+        model: &OpenAICompatibleModel,
+        prompt: &Prompt,
+        config: &crate::generation::GenerationConfig,
+        tool_definitions: Option<&[ToolDefinition]>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
+    {
+        self.generate_stream_with_server_tools(model, prompt, config, tool_definitions, &[])
+            .await
+    }
+
     /// Generate a completion with streaming.
+    ///
+    /// Server tools are refused with [`Error::InvalidRequest`]: the SDK's Chat
+    /// Completions codec does not currently encode hosted (server) tools.
     ///
     /// The returned stream yields
     /// [`ProviderStreamEvent`](crate::provider::ProviderStreamEvent) values and
@@ -222,17 +273,19 @@ impl OpenAICompatibleProvider {
     /// opening the stream. Transport failures encountered mid-stream are
     /// yielded as [`Error::Stream`] items.
     #[instrument(skip(self, prompt, config))]
-    pub async fn generate_stream(
+    pub async fn generate_stream_with_server_tools(
         &self,
         model: &OpenAICompatibleModel,
         prompt: &Prompt,
         config: &crate::generation::GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[crate::message::ServerToolDefinition],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
     {
         let requested = RequestedCapabilities::of(config, tool_definitions);
         self.check_declared_capabilities(requested)?;
 
+        super::reject_server_tools(ProviderKind::OpenAICompatible, server_tools)?;
         let request = self.build_request(model, prompt, config, true, tool_definitions);
         let url = self.chat_completions_url();
 
