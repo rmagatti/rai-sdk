@@ -11,6 +11,12 @@ the public API. Breaking changes are always called out below.
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/rmagatti/rai-sdk/compare/v0.5.0...v0.6.0) - 2026-12-08
+
+### Added
+
+- [**breaking**] support hosted web search and citations in Messages
+
 ### Added
 
 - *(anthropic)* provider-executed server tools (`ServerToolDefinition`, `RequestBuilder::server_tools`), with hosted web search blocks and citations on the wire stream and typed readers in `rai_sdk::web_search`.
