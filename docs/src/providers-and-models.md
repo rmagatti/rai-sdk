@@ -295,3 +295,7 @@ assert_eq!(total_tokens, Some(15));
 Older serialized usage objects still deserialize; new optional fields serialize
 only when present, so responses without cache or cost metadata retain their
 existing JSON shape. Wire framing and `WIRE_PROTOCOL_VERSION` are unchanged.
+
+`Usage::server_tool_use` (a `ServerToolUsage` with `web_search_requests` and
+`web_fetch_requests`) follows the same rules: struct literals need
+`..Usage::default()` or the new field, and it is omitted from JSON when absent.

@@ -262,6 +262,23 @@ pub enum Error {
     #[error("stream error: {0}")]
     Stream(String),
 
+    /// A stream ended cleanly at the transport level but before the provider
+    /// finished the response: a content block was left open, or the provider's
+    /// end-of-message event never arrived.
+    ///
+    /// Raised where a partial response would otherwise pass for a complete
+    /// one: on Anthropic Messages streams that advertise server tools or
+    /// replay provider blocks, and on wire streams that opted in with
+    /// [`RequestBuilder::provider_blocks`](crate::RequestBuilder::provider_blocks).
+    /// Not retryable as is: the partial output has already been delivered.
+    #[error("{provider} stream ended before the response was complete: {message}")]
+    IncompleteStream {
+        /// Provider whose stream was cut short.
+        provider: ProviderKind,
+        /// What was missing.
+        message: String,
+    },
+
     /// Timeout.
     ///
     /// Retryable: see [`Error::is_retryable`].
@@ -384,6 +401,7 @@ impl Error {
             Error::Serialization(_) => "serialization",
             Error::Http(_) => "http",
             Error::Stream(_) => "stream",
+            Error::IncompleteStream { .. } => "incomplete_stream",
             Error::Timeout { .. } => "timeout",
             Error::ToolProviderUnsupported { .. } => "tool_provider_unsupported",
             Error::ToolArguments { .. } => "tool_arguments",
@@ -404,6 +422,7 @@ impl Error {
             | Error::ProviderNotEnabled(provider)
             | Error::CapabilityUnsupported { provider, .. }
             | Error::ContentFiltered { provider, .. }
+            | Error::IncompleteStream { provider, .. }
             | Error::Timeout { provider }
             | Error::ToolProviderUnsupported { provider }
             | Error::StructuredOutput { provider, .. } => Some(*provider),

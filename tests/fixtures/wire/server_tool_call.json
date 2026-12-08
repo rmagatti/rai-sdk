@@ -1,0 +1,17 @@
+{
+  "block": {
+    "id": "srvtoolu_1",
+    "input": {
+      "query": "example query"
+    },
+    "name": "web_search",
+    "type": "server_tool_use"
+  },
+  "id": "srvtoolu_1",
+  "index": 0,
+  "input": {
+    "query": "example query"
+  },
+  "name": "web_search",
+  "type": "server_tool_call"
+}

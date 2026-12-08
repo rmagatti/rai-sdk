@@ -21,6 +21,7 @@
 - **Tool calling**: register typed async tools; `generate()` executes tool calls and feeds results back to the model until a final answer is produced.
 - **Streaming**: consume provider stream events directly, high-level stream events, or use `stream_accumulated()` to stream internally and return a full response. Dropping a stream aborts the upstream provider request.
 - **MCP tools** (`mcp` feature): register a Model Context Protocol server's whole tool catalog, with its schemas unchanged, and execute calls through one generic path that keeps MCP `isError` results as tool errors.
+- **Server tools** (Anthropic Messages codec): advertise provider-executed tools such as hosted web search with `.server_tools(..)`, receive their blocks and citations on the wire stream, and send a turn back verbatim with `Message::assistant_with_blocks`. The Chat Completions codec does not currently encode server tools and rejects them with a typed error. See the guide's [server tools chapter](https://rmagatti.github.io/rai-sdk/server-tools.html).
 - **Proxyable streams**: `stream_wire_events()` yields serializable events so a server can re-emit a generation to its own clients over SSE, and `StreamAccumulator` reassembles them on the far side.
 - **Local and self-hosted models**: point a client at any OpenAI-compatible endpoint — Ollama, vLLM, LM Studio — with no API key required, and get a typed error rather than an opaque HTTP failure when the endpoint cannot do tools or structured output.
 - **Retry/backoff**: transient `RateLimit`, `Timeout`, and HTTP errors are retried with configurable exponential backoff and jitter.
@@ -466,7 +467,7 @@ Unlike the other streaming methods, `stream_wire_events()` items are not `Result
 
 A mid-stream provider failure arrives as `error` rather than as a truncated response, so a client can tell "the provider refused" from "the network died" — the latter being a stream that ends with no terminal event at all. `StreamAccumulator::finish()` enforces that distinction.
 
-**The `"type"` strings and each event's field names are a compatibility surface.** A server and a client can be built from different `rai-sdk` versions, so renaming or removing one is a breaking change and will be called out in the changelog; adding a variant is not. `WireStreamEvent` and `WireErrorKind` are both `#[non_exhaustive]`, and an unrecognized error kind deserializes into `WireErrorKind::Other`, so match with a catch-all arm. `WIRE_PROTOCOL_VERSION` names the current revision of the framing and rides on every `message_start`.
+**The `"type"` strings and each event's field names are a compatibility surface.** A server and a client can be built from different `rai-sdk` versions, so renaming or removing one is a breaking change and will be called out in the changelog; adding a variant is not. `WireStreamEvent` and `WireErrorKind` are both `#[non_exhaustive]`, and an unrecognized error kind deserializes into `WireErrorKind::Other`, so match with a catch-all arm. `WIRE_PROTOCOL_VERSION` names the revision of the framing a default stream speaks and rides on every `message_start`. Because serde rejects an unknown `"type"`, new event types are only sent on an explicit opt-in (`.provider_blocks(true)` or server tools), and such a stream announces `WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS` instead.
 
 ## Cancelling a Stream
 

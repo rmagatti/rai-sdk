@@ -40,6 +40,7 @@ impl From<ChatCompletionsUsage> for Usage {
             cache_write_tokens: details.and_then(|d| d.cache_write_tokens),
             cost_usd: usage.cost,
             upstream_inference_cost_usd: usage.cost_details.and_then(|d| d.upstream_inference_cost),
+            server_tool_use: None,
         }
     }
 }

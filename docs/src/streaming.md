@@ -238,7 +238,7 @@ A mid-stream provider failure arrives as `error` rather than as a truncated resp
 
 The `"type"` strings and each event's field names are a compatibility surface: a server and a client can be built from different `rai-sdk` versions. Renaming or removing one is a breaking change and will be called out in the changelog. Adding a variant is not, so match with a catch-all arm — `WireStreamEvent` and `WireErrorKind` are both `#[non_exhaustive]`, and an unrecognized error kind deserializes into `WireErrorKind::Other` instead of failing.
 
-`WIRE_PROTOCOL_VERSION` names the current revision of the framing and rides on every `message_start`. It is bumped only when a client must react to a framing change, never for additive variants.
+`WIRE_PROTOCOL_VERSION` names the revision of the framing a default stream speaks and rides on every `message_start`. A new event type is not transparent to an older client — serde rejects a `"type"` it does not know — so new event types are only sent on an explicit opt-in, and a stream that carries them announces a higher version. The provider-block events (`text_block`, `tool_use_block`, `server_tool_call`, `server_tool_result`, `opaque_block`) are sent only with `.provider_blocks(true)` or server tools, and such a stream announces `WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS`. See [Server tools and provider blocks](./server-tools.md).
 
 ## Usage snapshots
 

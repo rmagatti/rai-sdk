@@ -1,0 +1,18 @@
+{
+  "block": {
+    "content": [
+      {
+        "encrypted_content": "opaque-content",
+        "page_age": "1 day ago",
+        "title": "Example page",
+        "type": "web_search_result",
+        "url": "https://example.com/page"
+      }
+    ],
+    "tool_use_id": "srvtoolu_1",
+    "type": "web_search_tool_result"
+  },
+  "index": 1,
+  "tool_use_id": "srvtoolu_1",
+  "type": "server_tool_result"
+}

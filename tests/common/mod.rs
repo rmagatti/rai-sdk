@@ -259,6 +259,23 @@ pub fn describe_event(event: &ProviderStreamEvent) -> String {
         ProviderStreamEvent::ToolCallChunk { id, arguments } => {
             format!("tool_chunk:{id}:{arguments}")
         }
+        ProviderStreamEvent::ServerToolCall {
+            id, name, input, ..
+        } => {
+            format!("server_tool_call:{id}:{name}:{input}")
+        }
+        ProviderStreamEvent::ServerToolResult {
+            tool_use_id, block, ..
+        } => {
+            format!("server_tool_result:{tool_use_id}:{}", block["type"])
+        }
+        ProviderStreamEvent::TextBlock { index, block } => format!("text_block:{index}:{block}"),
+        ProviderStreamEvent::OpaqueBlock { index, block } => {
+            format!("opaque_block:{index}:{block}")
+        }
+        ProviderStreamEvent::ToolUseBlock { index, id, block } => {
+            format!("tool_use_block:{index}:{id}:{block}")
+        }
         ProviderStreamEvent::Done {
             finish_reason,
             usage,
@@ -326,6 +343,14 @@ impl Drop for SplitSseServer {
 
 /// Serve `parts` on one connection, flushing between each part.
 pub async fn split_sse(parts: Vec<String>) -> SplitSseServer {
+    split_sse_bytes(parts.into_iter().map(String::into_bytes).collect()).await
+}
+
+/// Serve raw byte `parts` on one connection, flushing between each part.
+///
+/// Unlike [`split_sse`], a part may end in the middle of a multi-byte UTF-8
+/// character, which is how a network chunk boundary can fall.
+pub async fn split_sse_bytes(parts: Vec<Vec<u8>>) -> SplitSseServer {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -355,7 +380,7 @@ pub async fn split_sse(parts: Vec<String>) -> SplitSseServer {
         }
 
         for part in parts {
-            if socket.write_all(part.as_bytes()).await.is_err() {
+            if socket.write_all(&part).await.is_err() {
                 return;
             }
             if socket.flush().await.is_err() {

@@ -9,6 +9,7 @@
 - [Structured output](./structured-output.md)
 - [Tool calling](./tool-calling.md)
 - [MCP tools](./mcp.md)
+- [Server tools and provider blocks](./server-tools.md)
 - [Streaming](./streaming.md)
 - [Multimodal prompts](./multimodal-prompts.md)
 - [Retries and error handling](./retries-and-errors.md)

@@ -95,16 +95,14 @@ impl OpenRouterProvider {
         })
     }
 
-    /// Generate a completion (non-streaming).
+    /// Generate a completion (non-streaming) without server tools.
+    ///
+    /// Equivalent to [`generate_with_server_tools`](Self::generate_with_server_tools)
+    /// with no server tools.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Http`] if the request cannot be sent,
-    /// [`Error::Auth`]/[`Error::RateLimit`]/[`Error::InvalidRequest`]/[`Error::Request`]
-    /// depending on the status code OpenRouter replies with, and
-    /// [`Error::Request`] if the response contains no choices or a tool call
-    /// with unparseable arguments.
-    #[instrument(skip(self, prompt, config))]
+    /// Same as [`generate_with_server_tools`](Self::generate_with_server_tools).
     pub async fn generate(
         &self,
         model: &OpenRouterModel,
@@ -112,11 +110,41 @@ impl OpenRouterProvider {
         config: &crate::generation::GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
     ) -> Result<Response> {
+        self.generate_with_server_tools(model, prompt, config, tool_definitions, &[])
+            .await
+    }
+
+    /// Generate a completion (non-streaming).
+    ///
+    /// Server tools are refused with [`Error::InvalidRequest`]: the SDK's Chat
+    /// Completions codec does not currently encode hosted (server) tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidRequest`] if `server_tools` is non-empty, since
+    /// the SDK's Chat Completions codec does not currently encode hosted
+    /// (server) tools.
+    ///
+    /// Returns [`Error::Http`] if the request cannot be sent,
+    /// [`Error::Auth`]/[`Error::RateLimit`]/[`Error::InvalidRequest`]/[`Error::Request`]
+    /// depending on the status code OpenRouter replies with, and
+    /// [`Error::Request`] if the response contains no choices or a tool call
+    /// with unparseable arguments.
+    #[instrument(skip(self, prompt, config))]
+    pub async fn generate_with_server_tools(
+        &self,
+        model: &OpenRouterModel,
+        prompt: &Prompt,
+        config: &crate::generation::GenerationConfig,
+        tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[crate::message::ServerToolDefinition],
+    ) -> Result<Response> {
         info!(
             model = model.as_str(),
             "Generating completion with OpenRouter"
         );
 
+        super::reject_server_tools(ProviderKind::OpenRouter, server_tools)?;
         let request = self.build_request(model, prompt, config, false, tool_definitions);
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -137,7 +165,30 @@ impl OpenRouterProvider {
         self.parse_response(model, response_body)
     }
 
+    /// Generate a completion (streaming) without server tools.
+    ///
+    /// Equivalent to [`generate_stream_with_server_tools`](Self::generate_stream_with_server_tools)
+    /// with no server tools.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`generate_stream_with_server_tools`](Self::generate_stream_with_server_tools).
+    pub async fn generate_stream(
+        &self,
+        model: &OpenRouterModel,
+        prompt: &Prompt,
+        config: &crate::generation::GenerationConfig,
+        tool_definitions: Option<&[ToolDefinition]>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
+    {
+        self.generate_stream_with_server_tools(model, prompt, config, tool_definitions, &[])
+            .await
+    }
+
     /// Generate a completion with streaming.
+    ///
+    /// Server tools are refused with [`Error::InvalidRequest`]: the SDK's Chat
+    /// Completions codec does not currently encode hosted (server) tools.
     ///
     /// The returned stream yields
     /// [`ProviderStreamEvent`](crate::provider::ProviderStreamEvent) values and
@@ -150,14 +201,16 @@ impl OpenRouterProvider {
     /// opening the stream. Transport failures encountered mid-stream are
     /// yielded as [`Error::Stream`] items.
     #[instrument(skip(self, prompt, config))]
-    pub async fn generate_stream(
+    pub async fn generate_stream_with_server_tools(
         &self,
         model: &OpenRouterModel,
         prompt: &Prompt,
         config: &crate::generation::GenerationConfig,
         tool_definitions: Option<&[ToolDefinition]>,
+        server_tools: &[crate::message::ServerToolDefinition],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<crate::provider::ProviderStreamEvent>> + Send>>>
     {
+        super::reject_server_tools(ProviderKind::OpenRouter, server_tools)?;
         let request = self.build_request(model, prompt, config, true, tool_definitions);
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -190,30 +243,45 @@ impl OpenRouterProvider {
             .iter()
             .map(|m| {
                 let content = if m.is_multimodal() {
-                    Some(OpenRouterMessageContent::Blocks(
-                        m.content_blocks
-                            .iter()
-                            .map(|block| match block {
-                                ContentBlock::Text { text } => {
-                                    OpenRouterContentBlock::Text { text: text.clone() }
-                                }
-                                ContentBlock::Image { source } => {
-                                    let url = match source {
-                                        ImageSource::Url { url } => url.clone(),
-                                        ImageSource::Base64 { media_type, data } => {
-                                            format!("data:{media_type};base64,{data}")
-                                        }
-                                    };
-                                    OpenRouterContentBlock::ImageUrl {
-                                        image_url: OpenRouterImageUrl { url },
+                    let blocks: Vec<_> = m
+                        .content_blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => {
+                                Some(OpenRouterContentBlock::Text { text: text.clone() })
+                            }
+                            ContentBlock::Image { source } => {
+                                let url = match source {
+                                    ImageSource::Url { url } => url.clone(),
+                                    ImageSource::Base64 { media_type, data } => {
+                                        format!("data:{media_type};base64,{data}")
                                     }
+                                };
+                                Some(OpenRouterContentBlock::ImageUrl {
+                                    image_url: OpenRouterImageUrl { url },
+                                })
+                            }
+                                                        // A provider's raw text block still carries the answer text;
+                            // any other native block has no Chat Completions form.
+                            ContentBlock::ProviderBlock { .. } => match block.as_text() {
+                                Some(text) => Some(OpenRouterContentBlock::Text {
+                                    text: text.to_string(),
+                                }),
+                                None => {
+                                    debug!("Skipping a provider-native content block for OpenRouter Chat Completions");
+                                    None
                                 }
-                                _ => unimplemented!(
-                                    "Audio, Video, and File blocks are not yet supported for OpenRouter"
-                                ),
-                            })
-                            .collect(),
-                    ))
+                            },
+                            // Sent as the message's `tool_calls` instead.
+                            ContentBlock::ToolUse { .. } => None,
+                            ContentBlock::Audio { .. }
+                            | ContentBlock::Video { .. }
+                            | ContentBlock::File { .. } => unimplemented!(
+                                "Audio, Video, and File blocks are not yet supported for OpenRouter"
+                            ),
+                        })
+                        .collect();
+                    (!blocks.is_empty()).then_some(OpenRouterMessageContent::Blocks(blocks))
                 } else if !m.content.is_empty() {
                     Some(OpenRouterMessageContent::Text(m.content.clone()))
                 } else {
@@ -400,7 +468,7 @@ impl OpenRouterProvider {
     where
         S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
     {
-        let mut buffer = String::new();
+        let mut buffer = super::SseBuffer::default();
 
         async_stream::stream! {
             tokio::pin!(byte_stream);
@@ -411,11 +479,12 @@ impl OpenRouterProvider {
             'read: while let Some(chunk_result) = byte_stream.next().await {
                 match chunk_result {
                     Ok(bytes) => {
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
+                        if let Err(error) = buffer.push(&bytes) {
+                            yield Err(error);
+                            return;
+                        }
 
-                        while let Some(event_end) = buffer.find("\n\n") {
-                            let event = buffer[..event_end].to_string();
-                            buffer = buffer[event_end + 2..].to_string();
+                        while let Some(event) = buffer.next_event() {
 
                             for line in event.lines() {
                                 if let Some(data) = line.strip_prefix("data: ") {

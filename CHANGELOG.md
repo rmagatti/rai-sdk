@@ -11,6 +11,26 @@ the public API. Breaking changes are always called out below.
 
 ## [Unreleased]
 
+### Added
+
+- *(anthropic)* provider-executed server tools (`ServerToolDefinition`, `RequestBuilder::server_tools`), with hosted web search blocks and citations on the wire stream and typed readers in `rai_sdk::web_search`.
+- *(anthropic)* replayable provider blocks: `ContentBlock::ProviderBlock`, `ContentBlock::ToolUse` and `Message::assistant_with_blocks` send an assistant turn back exactly, including citations, signed or redacted thinking and `pause_turn` continuations. Streams report the blocks under the `RequestBuilder::provider_blocks` opt-in.
+- `Usage::server_tool_use` with server-tool request counts.
+- `Error::IncompleteStream` / `WireErrorKind::IncompleteStream` for a stream cut off before the provider finished a turn that is meant to be replayed.
+
+### Fixed
+
+- *(anthropic)* streamed `input_json_delta` fragments are attributed to the block they belong to, never to an earlier tool call.
+- Server-sent events are decoded per complete event, so a multi-byte character split across network chunks no longer turns into U+FFFD.
+
+### Migration notes
+
+- `ContentBlock`, `ProviderStreamEvent` and `WireStreamEvent` gained variants; exhaustive matches need the new arms (`WireStreamEvent` is `#[non_exhaustive]`, so a catch-all arm already compiles).
+- `Usage` gained `server_tool_use`; struct literals need the field or `..Usage::default()`.
+- Provider types keep their `generate` / `generate_stream` signatures; the `*_with_server_tools` variants take server tools. The Chat Completions codec rejects server tools with `Error::InvalidRequest`.
+- `Error` gained `IncompleteStream`; exhaustive matches need the arm.
+- Wire protocol: default streams are unchanged and announce version 1. A stream that opts in to provider blocks announces `WIRE_PROTOCOL_VERSION_PROVIDER_BLOCKS` (2); clients built against an older `rai-sdk` cannot parse its new event types and should refuse it.
+
 ## [0.5.0](https://github.com/rmagatti/rai-sdk/compare/v0.4.2...v0.5.0) - 2026-10-31
 
 ### Added
